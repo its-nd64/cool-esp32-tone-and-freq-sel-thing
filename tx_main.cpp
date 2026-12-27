@@ -26,9 +26,16 @@ static int g_atten = ATTEN_MAX;
 static uint32_t g_xtal = 40;
 static uint32_t g_word = 0;
 static double g_cal_mhz = 0;
+static double g_mhz = 2400.0 + BOOT_CHAN;
 static bool g_table = false, g_div56 = false;
 static bool g_r0_saved = false, g_r2_saved = false;
 static uint8_t g_reg62_0 = 0, g_reg62_2 = 0;
+
+struct Tuned {
+    uint32_t us, word;
+    double actual;
+    uint8_t r7;
+};
 
 static uint8_t pll_read(uint8_t reg) { return ram_chip_i2c_readReg(PLL_BLOCK, PLL_HOST, reg); }
 static void pll_write(uint8_t reg, uint8_t val) { ram_chip_i2c_writeReg(PLL_BLOCK, PLL_HOST, reg, val); }
@@ -64,26 +71,38 @@ static void calibrate(double mhz, bool table, bool alt) {
         pll_write(0, (uint8_t)(g_reg62_0 & ~0x80u));
         rom_set_rf_freq_offset(g_xtal == 26 ? 1 : g_xtal == 24 ? 2 : 0, pll_khz / 1000u, offset);
         lo_divider(alt);
-        delay(3);
+        delayMicroseconds(100);
         g_cal_mhz = whole;
     }
     g_table = table;
     g_word = ((uint32_t)sdm_read(3) << 16) | ((uint32_t)sdm_read(4) << 8) | sdm_read(5);
 }
 
-static void tune(double mhz) {
-    if (!(mhz >= F_MIN && mhz <= F_MAX)) { Serial.println("range is 1804..2910"); return; }
-    uint32_t t0 = micros();
-    bool table = mhz >= 2400.0 && mhz <= 2483.5;
-    bool alt = mhz < 2210.0;
-    if (g_cal_mhz == 0 || fabs(mhz - g_cal_mhz) > CAL_WINDOW_MHZ || table != g_table || alt != g_div56) calibrate(mhz, table, alt);
-    double step_mhz = g_xtal * (alt ? 0.625 : 0.75);
-    uint32_t word = (uint32_t)llround((mhz / step_mhz - 32.0) * 65536.0);
+static bool in_range(double mhz) { return mhz >= F_MIN && mhz <= F_MAX; }
+static bool use_table(double mhz) { return mhz >= 2400.0 && mhz <= 2483.5; }
+static bool use_alt(double mhz) { return mhz < 2210.0; }
+static double sdm_step(bool alt) { return g_xtal * (alt ? 0.625 : 0.75); }
+static uint32_t sdm_word(double mhz, bool alt) { return (uint32_t)llround((mhz / sdm_step(alt) - 32.0) * 65536.0); }
+
+static void write_word(uint32_t word) {
     uint32_t diff = word ^ g_word;
     if (diff & 0xff0000) sdm_write(3, (uint8_t)(word >> 16));
     if (diff & 0x00ff00) sdm_write(4, (uint8_t)(word >> 8));
     if (diff & 0x0000ff) sdm_write(5, (uint8_t)word);
     g_word = word;
+}
+
+static Tuned set_freq(double mhz) {
+    Tuned t = {};
+    uint32_t t0 = micros();
+    bool table = use_table(mhz);
+    bool alt = use_alt(mhz);
+    if (g_cal_mhz == 0 || fabs(mhz - g_cal_mhz) > CAL_WINDOW_MHZ || table != g_table || alt != g_div56) {
+        calibrate(mhz, table, alt);
+    }
+    double step_mhz = sdm_step(alt);
+    uint32_t word = sdm_word(mhz, alt);
+    write_word(word);
     uint8_t r7 = pll_read(7);
     if (mhz < F_SOLID_MIN && (r7 & 0x30)) {
         if (!g_r2_saved) { g_reg62_2 = pll_read(2); g_r2_saved = true; }
@@ -91,9 +110,22 @@ static void tune(double mhz) {
         delayMicroseconds(300);
         r7 = pll_read(7);
     }
-    uint32_t us = micros() - t0;
-    Serial.printf("%u us %.6f MHz word=0x%06x r7=%02x %s%s\n", (unsigned)us, (word / 65536.0 + 32.0) * step_mhz, (unsigned)word, r7,
-                  (r7 & 0x30) ? "OUT OF RANGE" : "ok", (mhz < F_SOLID_MIN || mhz > F_SOLID_MAX) ? " stretch" : "");
+    g_mhz = mhz;
+    t.us = micros() - t0;
+    t.word = word;
+    t.actual = (word / 65536.0 + 32.0) * step_mhz;
+    t.r7 = r7;
+    return t;
+}
+
+static void report(const Tuned &t, double mhz) {
+    Serial.printf("%u us %.6f MHz word=0x%06x r7=%02x %s%s\n", (unsigned)t.us, t.actual, (unsigned)t.word, t.r7,
+                  (t.r7 & 0x30) ? "OUT OF RANGE" : "ok", (mhz < F_SOLID_MIN || mhz > F_SOLID_MAX) ? " stretch" : "");
+}
+
+static void tune(double mhz) {
+    if (!in_range(mhz)) { Serial.println("range is 1804..2910"); return; }
+    report(set_freq(mhz), mhz);
 }
 
 static void help(void) {
